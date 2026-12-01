@@ -47,15 +47,28 @@ public struct FolderProtection: Sendable, Equatable {
 
     /// Protection for a new folder, and the folder key it wraps.
     public static func create(password: String) throws -> (protection: FolderProtection, folderKey: SecureBytes) {
-        try create(password: password, iterations: KeyDerivation.folderIterations)
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        return try create(passwordBytes: passwordBytes)
+    }
+
+    /// `create` from the password's UTF-8 bytes, which stay the caller's to clear.
+    public static func create(passwordBytes: SecureBytes) throws -> (protection: FolderProtection, folderKey: SecureBytes) {
+        try create(passwordBytes: passwordBytes, iterations: KeyDerivation.folderIterations)
     }
 
     /// `create` with chosen rounds: the old count only for tests and
     /// fixtures that need a folder as earlier releases protected it.
     static func create(password: String, iterations: UInt32) throws -> (protection: FolderProtection, folderKey: SecureBytes) {
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        return try create(passwordBytes: passwordBytes, iterations: iterations)
+    }
+
+    static func create(passwordBytes: SecureBytes, iterations: UInt32) throws -> (protection: FolderProtection, folderKey: SecureBytes) {
         let folderKey = try SecureBytes.random(count: 32)
         let salt = try KeyDerivation.makeSalt()
-        let passwordKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: salt, iterations: iterations)
+        let passwordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: salt, iterations: iterations)
         let protection = try FolderProtection(
             salt: salt,
             passwordHash: try passwordKey.withKeyBytes { Data(SHA256.hash(data: $0)) },
@@ -68,8 +81,15 @@ public struct FolderProtection: Sendable, Equatable {
     /// `readableIterations` the folder was protected with. A wrong password
     /// costs both derivations.
     public func unlock(password: String) throws -> SecureBytes {
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        return try unlock(passwordBytes: passwordBytes)
+    }
+
+    /// `unlock` from the password's UTF-8 bytes, which stay the caller's to clear.
+    public func unlock(passwordBytes: SecureBytes) throws -> SecureBytes {
         for iterations in Self.readableIterations {
-            let passwordKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: salt, iterations: iterations)
+            let passwordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: salt, iterations: iterations)
             let hash = try passwordKey.withKeyBytes { Data(SHA256.hash(data: $0)) }
             guard constantTimeEquals(hash, passwordHash) else { continue }
             do {

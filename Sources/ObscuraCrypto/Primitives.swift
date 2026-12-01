@@ -128,33 +128,57 @@ public enum KeyDerivation {
     /// The password is used as its UTF-8 bytes with no Unicode normalisation,
     /// as the app has always done, so a password typed with a different
     /// composition of the same accented character derives a different key.
+    ///
+    /// A `String` cannot be wiped, so the text stays in memory until Swift
+    /// reuses it. The byte copy made here is wiped. A caller that holds the
+    /// password as bytes can use `pbkdf2SHA256(passwordBytes:salt:iterations:)`
+    /// and wipe it itself.
     public static func pbkdf2SHA256(password: String, salt: Data, iterations: UInt32) throws -> SecureBytes {
+        let passwordBytes = passwordBytes(password)
+        defer { passwordBytes.clear() }
+        return try pbkdf2SHA256(passwordBytes: passwordBytes, salt: salt, iterations: iterations)
+    }
+
+    /// The same, from the password's UTF-8 bytes, which stay the caller's to
+    /// clear. Nothing here copies them, and every other function in this
+    /// package that takes a password has a form taking them too.
+    ///
+    /// Throws `keyCleared` for bytes already cleared, rather than deriving a
+    /// key from zeros.
+    public static func pbkdf2SHA256(passwordBytes: SecureBytes, salt: Data, iterations: UInt32) throws -> SecureBytes {
         guard iterations > 0 else { throw ObscuraCryptoError.keyDerivationFailed }
         let key = SecureBytes(count: keyLength)
-        var passwordBytes = Array(password.utf8)
-        defer { passwordBytes.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
-
-        let status = key.withUnsafeBytes { keyBuffer in
-            salt.withUnsafeBytes { saltBuffer in
-                passwordBytes.withUnsafeBufferPointer { passwordBuffer in
-                    passwordBuffer.withMemoryRebound(to: Int8.self) { password in
-                        CCKeyDerivationPBKDF(
-                            CCPBKDFAlgorithm(kCCPBKDF2),
-                            password.baseAddress,
-                            password.count,
-                            saltBuffer.bindMemory(to: UInt8.self).baseAddress,
-                            saltBuffer.count,
-                            CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                            iterations,
-                            UnsafeMutablePointer(mutating: keyBuffer.bindMemory(to: UInt8.self).baseAddress),
-                            keyLength
-                        )
-                    }
+        let status = try passwordBytes.withKeyBytes { passwordBuffer in
+            key.withUnsafeBytes { keyBuffer in
+                salt.withUnsafeBytes { saltBuffer in
+                    CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        passwordBuffer.bindMemory(to: Int8.self).baseAddress,
+                        passwordBuffer.count,
+                        saltBuffer.bindMemory(to: UInt8.self).baseAddress,
+                        saltBuffer.count,
+                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                        iterations,
+                        UnsafeMutablePointer(mutating: keyBuffer.bindMemory(to: UInt8.self).baseAddress),
+                        keyLength
+                    )
                 }
             }
         }
         guard status == kCCSuccess else { throw ObscuraCryptoError.keyDerivationFailed }
         return key
+    }
+
+    /// A password's UTF-8 bytes in a buffer that is wiped on release, for the
+    /// forms of this package's functions that take bytes. The array the bytes
+    /// pass through on the way is wiped at once. Converting once and passing
+    /// the bytes to every use of one password leaves no copy behind but this
+    /// one, which `clear()` wipes as soon as it is done with; `String` itself
+    /// cannot be wiped.
+    public static func passwordBytes(_ password: String) -> SecureBytes {
+        var utf8 = Array(password.utf8)
+        defer { utf8.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
+        return SecureBytes(copying: utf8)
     }
 
     /// A fresh random 32-byte salt.

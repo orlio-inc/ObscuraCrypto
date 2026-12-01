@@ -121,9 +121,16 @@ public struct VaultHeader: Sendable, Equatable {
     /// SQLCipher database that follows the header. A header made on its own,
     /// as the command-line tool does, records 0.
     public static func create(password: String, databaseSize: UInt64 = 0) throws -> (header: VaultHeader, masterKey: SecureBytes) {
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        return try create(passwordBytes: passwordBytes, databaseSize: databaseSize)
+    }
+
+    /// `create` from the password's UTF-8 bytes, which stay the caller's to clear.
+    public static func create(passwordBytes: SecureBytes, databaseSize: UInt64 = 0) throws -> (header: VaultHeader, masterKey: SecureBytes) {
         let masterKey = try SecureBytes.random(count: 32)
         let salt = try KeyDerivation.makeSalt()
-        let passwordKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: salt, iterations: KeyDerivation.vaultIterations)
+        let passwordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: salt, iterations: KeyDerivation.vaultIterations)
         let header = VaultHeader(
             salt: salt,
             wrappedMasterKey: try masterKey.withKeyBytes { try AESGCM.seal($0, key: passwordKey) },
@@ -138,8 +145,15 @@ public struct VaultHeader: Sendable, Equatable {
     /// format's floor, so a doctored header cannot make a weak password
     /// cheaper to guess.
     public func unlock(password: String) throws -> SecureBytes {
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        return try unlock(passwordBytes: passwordBytes)
+    }
+
+    /// `unlock` from the password's UTF-8 bytes, which stay the caller's to clear.
+    public func unlock(passwordBytes: SecureBytes) throws -> SecureBytes {
         try checkIterations()
-        let passwordKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: salt, iterations: kdfIterations)
+        let passwordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: salt, iterations: kdfIterations)
         do {
             return try AESGCM.unwrapKey(wrappedMasterKey, with: passwordKey)
         } catch ObscuraCryptoError.authenticationFailed {
@@ -152,9 +166,21 @@ public struct VaultHeader: Sendable, Equatable {
     /// Nothing else in the vault changes: the database and every media file
     /// stay encrypted with the master key they already use.
     public func changingPassword(from oldPassword: String, to newPassword: String) throws -> VaultHeader {
-        let masterKey = try unlock(password: oldPassword)
+        let oldBytes = KeyDerivation.passwordBytes(oldPassword)
+        let newBytes = KeyDerivation.passwordBytes(newPassword)
+        defer {
+            oldBytes.clear()
+            newBytes.clear()
+        }
+        return try changingPassword(from: oldBytes, to: newBytes)
+    }
+
+    /// `changingPassword` from the passwords' UTF-8 bytes, which stay the
+    /// caller's to clear.
+    public func changingPassword(from oldPasswordBytes: SecureBytes, to newPasswordBytes: SecureBytes) throws -> VaultHeader {
+        let masterKey = try unlock(passwordBytes: oldPasswordBytes)
         let newSalt = try KeyDerivation.makeSalt()
-        let newPasswordKey = try KeyDerivation.pbkdf2SHA256(password: newPassword, salt: newSalt, iterations: KeyDerivation.vaultIterations)
+        let newPasswordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: newPasswordBytes, salt: newSalt, iterations: KeyDerivation.vaultIterations)
         return VaultHeader(
             cipherSuite: cipherSuite,
             kdfIterations: KeyDerivation.vaultIterations,
@@ -178,12 +204,20 @@ public struct VaultHeader: Sendable, Equatable {
     /// the old password is not known but the master key is, from a recovery
     /// phrase. Refuses a key that is not this vault's.
     public func settingPassword(_ newPassword: String, masterKey: SecureBytes) throws -> VaultHeader {
+        let passwordBytes = KeyDerivation.passwordBytes(newPassword)
+        defer { passwordBytes.clear() }
+        return try settingPassword(passwordBytes: passwordBytes, masterKey: masterKey)
+    }
+
+    /// `settingPassword` from the password's UTF-8 bytes, which stay the
+    /// caller's to clear.
+    public func settingPassword(passwordBytes: SecureBytes, masterKey: SecureBytes) throws -> VaultHeader {
         try masterKey.checkNotCleared()
         guard opens(masterKey: masterKey) else {
             throw ObscuraCryptoError.authenticationFailed
         }
         let newSalt = try KeyDerivation.makeSalt()
-        let newPasswordKey = try KeyDerivation.pbkdf2SHA256(password: newPassword, salt: newSalt, iterations: KeyDerivation.vaultIterations)
+        let newPasswordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: newSalt, iterations: KeyDerivation.vaultIterations)
         return VaultHeader(
             cipherSuite: cipherSuite,
             kdfIterations: KeyDerivation.vaultIterations,

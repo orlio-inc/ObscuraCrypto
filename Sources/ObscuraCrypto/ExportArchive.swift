@@ -310,7 +310,15 @@ public struct ExportIndex: Sendable, Equatable {
     /// Unwraps the exported vault's master key. The app exports with the
     /// vault's own password, so this is normally the export password too.
     public func unlockMasterKey(password: String) throws -> SecureBytes {
-        let passwordKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: vaultSalt, iterations: KeyDerivation.vaultIterations)
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        return try unlockMasterKey(passwordBytes: passwordBytes)
+    }
+
+    /// `unlockMasterKey` from the password's UTF-8 bytes, which stay the
+    /// caller's to clear.
+    public func unlockMasterKey(passwordBytes: SecureBytes) throws -> SecureBytes {
+        let passwordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: vaultSalt, iterations: KeyDerivation.vaultIterations)
         do {
             return try AESGCM.unwrapKey(wrappedMasterKey, with: passwordKey)
         } catch ObscuraCryptoError.authenticationFailed {
@@ -360,7 +368,15 @@ public final class ExportArchive {
     static let maximumRecordSize = UInt32(1_048_576 + AESGCM.overhead)
 
     /// Opens `url`, checks `password` against the header, and reads the index.
-    public init(url: URL, password: String) throws {
+    public convenience init(url: URL, password: String) throws {
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        try self.init(url: url, passwordBytes: passwordBytes)
+    }
+
+    /// `init(url:password:)` from the password's UTF-8 bytes, which stay the
+    /// caller's to clear.
+    public init(url: URL, passwordBytes: SecureBytes) throws {
         handle = try FileHandle(forReadingFrom: url)
         do {
             header = try ExportHeader(parsing: try handle.read(upToCount: ExportHeader.maximumSize) ?? Data())
@@ -372,7 +388,7 @@ public final class ExportArchive {
                 throw ObscuraCryptoError.invalidExport("\(header.kdfIterations) key derivation rounds is implausibly many")
             }
 
-            let exportKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: header.salt, iterations: header.kdfIterations)
+            let exportKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: header.salt, iterations: header.kdfIterations)
             // Version 1 seals under the export key itself; version 2 under a
             // key derived from it.
             key = header.version == 1 ? try exportKey.symmetricKey : try ExportHeader.recordKey(exportKey)
@@ -468,7 +484,15 @@ public final class ExportArchive {
     /// anyone it is done.
     public static func verify(url: URL, password: String,
                               progress: ((_ bytesRead: Int64, _ total: Int64) -> Void)? = nil) throws {
-        let archive = try ExportArchive(url: url, password: password)
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        try verify(url: url, passwordBytes: passwordBytes, progress: progress)
+    }
+
+    /// `verify` from the password's UTF-8 bytes, which stay the caller's to clear.
+    public static func verify(url: URL, passwordBytes: SecureBytes,
+                              progress: ((_ bytesRead: Int64, _ total: Int64) -> Void)? = nil) throws {
+        let archive = try ExportArchive(url: url, passwordBytes: passwordBytes)
         let total = archive.index.contentSize
         var done: Int64 = 0
         try archive.skipDatabase()
@@ -563,9 +587,25 @@ public final class ExportWriter {
                       rounds: KeyDerivation.vaultIterations, recordSize: Self.recordSize)
     }
 
+    /// `init(url:password:manifest:attributes:)` from the password's UTF-8
+    /// bytes, which stay the caller's to clear.
+    public convenience init(url: URL, passwordBytes: SecureBytes, manifest: Data,
+                            attributes: [FileAttributeKey: Any]? = nil) throws {
+        try self.init(url: url, passwordBytes: passwordBytes, manifest: manifest, attributes: attributes,
+                      rounds: KeyDerivation.vaultIterations, recordSize: Self.recordSize)
+    }
+
     /// With chosen rounds, record size and key block: other values only for
     /// tests (a lock of a type no reader knows yet).
-    init(url: URL, password: String, manifest: Data, attributes: [FileAttributeKey: Any]?,
+    convenience init(url: URL, password: String, manifest: Data, attributes: [FileAttributeKey: Any]?,
+                     rounds: UInt32, recordSize: Int, keyBlock: Data = Data([0])) throws {
+        let passwordBytes = KeyDerivation.passwordBytes(password)
+        defer { passwordBytes.clear() }
+        try self.init(url: url, passwordBytes: passwordBytes, manifest: manifest, attributes: attributes,
+                      rounds: rounds, recordSize: recordSize, keyBlock: keyBlock)
+    }
+
+    init(url: URL, passwordBytes: SecureBytes, manifest: Data, attributes: [FileAttributeKey: Any]?,
          rounds: UInt32, recordSize: Int, keyBlock: Data = Data([0])) throws {
         guard manifest.count <= Int(ExportArchive.maximumManifestSize) else {
             throw ObscuraCryptoError.invalidExport("the manifest is too large")
@@ -579,7 +619,7 @@ public final class ExportWriter {
 
         let salt = try KeyDerivation.makeSalt()
         let prefix = try SecureRandom.bytes(4)
-        let exportKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: salt, iterations: rounds)
+        let exportKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: salt, iterations: rounds)
         header = try ExportHeader.version2(salt: salt, rounds: rounds, noncePrefix: prefix, recordSize: recordSize,
                                            keyCommitment: try ExportHeader.keyCommitment(exportKey), keyBlock: keyBlock)
         guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: attributes) else {

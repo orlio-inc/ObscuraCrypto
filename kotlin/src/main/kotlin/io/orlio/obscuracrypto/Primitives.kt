@@ -33,12 +33,22 @@ object KeyDerivation {
      * as the iOS app has always done, so a password typed with a different
      * composition of the same accented character derives a different key.
      */
-    fun pbkdf2SHA256(password: String, salt: ByteArray, iterations: Int): SecureBytes {
-        val passwordBytes = password.toByteArray(Charsets.UTF_8)
+    fun pbkdf2SHA256(password: String, salt: ByteArray, iterations: Int): SecureBytes =
+        withPasswordBytes(password) { pbkdf2SHA256(it, salt, iterations) }
+
+    /**
+     * Runs [body] with [password]'s UTF-8 bytes and zero-fills them after.
+     *
+     * A `String` cannot be cleared, so the text itself stays in memory until
+     * the garbage collector reuses it. Every function in this package that
+     * takes a password also takes its bytes, which stay the caller's to clear.
+     */
+    internal inline fun <T> withPasswordBytes(password: String, body: (ByteArray) -> T): T {
+        val bytes = password.toByteArray(Charsets.UTF_8)
         try {
-            return pbkdf2SHA256(passwordBytes, salt, iterations)
+            return body(bytes)
         } finally {
-            passwordBytes.fill(0)
+            bytes.fill(0)
         }
     }
 

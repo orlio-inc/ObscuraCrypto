@@ -48,9 +48,12 @@ class FolderProtection(salt: ByteArray, passwordHash: ByteArray, wrappedFolderKe
      * Unwraps the folder key with [password], at whichever of [READABLE_ITERATIONS] the folder was protected with. A wrong password
      * costs both derivations.
      */
-    fun unlock(password: String): SecureBytes {
+    fun unlock(password: String): SecureBytes = KeyDerivation.withPasswordBytes(password) { unlock(it) }
+
+    /** [unlock] from the password's UTF-8 bytes, which stay the caller's to clear. */
+    fun unlock(passwordBytes: ByteArray): SecureBytes {
         for (iterations in READABLE_ITERATIONS) {
-            val passwordKey = KeyDerivation.pbkdf2SHA256(password, salt, iterations)
+            val passwordKey = KeyDerivation.pbkdf2SHA256(passwordBytes, salt, iterations)
             try {
                 if (!constantTimeEquals(hash(passwordKey), passwordHash)) continue
                 try {
@@ -77,11 +80,17 @@ class FolderProtection(salt: ByteArray, passwordHash: ByteArray, wrappedFolderKe
         /** Protection for a new folder, and the folder key it wraps. */
         fun create(password: String): Created = create(password, KeyDerivation.FOLDER_ITERATIONS)
 
+        /** [create] from the password's UTF-8 bytes, which stay the caller's to clear. */
+        fun create(passwordBytes: ByteArray): Created = create(passwordBytes, KeyDerivation.FOLDER_ITERATIONS)
+
         /** [create] with chosen rounds: the old count only for tests and fixtures that need a folder as earlier releases protected it. */
-        internal fun create(password: String, iterations: Int): Created {
+        internal fun create(password: String, iterations: Int): Created =
+            KeyDerivation.withPasswordBytes(password) { create(it, iterations) }
+
+        internal fun create(passwordBytes: ByteArray, iterations: Int): Created {
             val folderKey = SecureBytes.random(32)
             val salt = KeyDerivation.makeSalt()
-            val passwordKey = KeyDerivation.pbkdf2SHA256(password, salt, iterations)
+            val passwordKey = KeyDerivation.pbkdf2SHA256(passwordBytes, salt, iterations)
             try {
                 val protection = FolderProtection(
                     salt = salt,

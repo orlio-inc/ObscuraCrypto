@@ -197,11 +197,27 @@ object SharedItemsFile {
     }
 
     /**
+     * [write] under a password given as its UTF-8 bytes, which stay the caller's to clear. A file without a password is written by
+     * [write] with null.
+     */
+    fun write(sources: List<Source>, passwordBytes: ByteArray, destination: File) {
+        writeSealed(sources, passwordBytes, destination, KeyDerivation.VAULT_ITERATIONS, RECORD_SIZE)
+    }
+
+    /**
      * [write] with chosen rounds, record size, manifest and padding: other values only for tests and fixtures
      * (fewer rounds than a reader accepts, small records that keep fixtures small, manifests and padding no writer makes).
      */
     internal fun write(
         sources: List<Source>, password: String?, destination: File, rounds: Int, recordSize: Int,
+        manifestOverride: ByteArray? = null, padding: Byte = 0,
+    ) {
+        if (password == null) return writeSealed(sources, null, destination, rounds, recordSize, manifestOverride, padding)
+        KeyDerivation.withPasswordBytes(password) { writeSealed(sources, it, destination, rounds, recordSize, manifestOverride, padding) }
+    }
+
+    private fun writeSealed(
+        sources: List<Source>, passwordBytes: ByteArray?, destination: File, rounds: Int, recordSize: Int,
         manifestOverride: ByteArray? = null, padding: Byte = 0,
     ) {
         if (sources.isEmpty() || sources.size > MAXIMUM_ITEMS) throw ObscuraCryptoException.TooManySharedItems(sources.size)
@@ -228,12 +244,12 @@ object SharedItemsFile {
             // A password lock is sealed with the header as associated data, and the header gives the key block's length: the lock's
             // size is fixed, so the header is final before the lock is made.
             val header = makeHeader(
-                KEY_COMMITMENT_SIZE + 1 + 3 + if (password == null) CONTENT_KEY_SIZE else PASSWORD_LOCK_SIZE,
+                KEY_COMMITMENT_SIZE + 1 + 3 + if (passwordBytes == null) CONTENT_KEY_SIZE else PASSWORD_LOCK_SIZE,
                 recordSize, Random.bytes(16), prefix,
             )
-            val keyBlock = keyCommitment(contentKey) + if (password != null) {
+            val keyBlock = keyCommitment(contentKey) + if (passwordBytes != null) {
                 val salt = KeyDerivation.makeSalt()
-                val passwordKey = KeyDerivation.pbkdf2SHA256(password, salt, rounds)
+                val passwordKey = KeyDerivation.pbkdf2SHA256(passwordBytes, salt, rounds)
                 val sealed = try {
                     contentKey.withBytes { AesGcm.seal(it, passwordKey.secretKey(), Random.bytes(AesGcm.NONCE_SIZE), header) }
                 } finally {
@@ -509,12 +525,16 @@ class SharedItemsPreamble private constructor(
      * A file with an open lock is refused when a password is given ([ObscuraCryptoException.SharedItemsNotLocked]): anyone who had it
      * could have made it or changed it, so it must not pass for one sealed with the password.
      */
-    internal fun contentKey(password: String?, roundsBudget: Long = SharedItemsFile.ROUNDS_BUDGET): SecureBytes {
+    internal fun contentKey(password: String?, roundsBudget: Long = SharedItemsFile.ROUNDS_BUDGET): SecureBytes =
+        if (password == null) contentKeyFromBytes(null, roundsBudget)
+        else KeyDerivation.withPasswordBytes(password) { contentKeyFromBytes(it, roundsBudget) }
+
+    internal fun contentKeyFromBytes(passwordBytes: ByteArray?, roundsBudget: Long = SharedItemsFile.ROUNDS_BUDGET): SecureBytes {
         locks.firstOrNull { it.type == SharedItemsFile.LockType.OPEN }?.let { open ->
             if (open.body.size != SharedItemsFile.CONTENT_KEY_SIZE) {
                 throw ObscuraCryptoException.InvalidSharedItems("an open lock that holds no key")
             }
-            if (password != null) throw ObscuraCryptoException.SharedItemsNotLocked()
+            if (passwordBytes != null) throw ObscuraCryptoException.SharedItemsNotLocked()
             val key = SecureBytes.copying(open.body)
             if (!isCommitted(key)) {
                 key.clear()
@@ -524,7 +544,7 @@ class SharedItemsPreamble private constructor(
         }
         val passwordLocks = locks.filter { it.type == SharedItemsFile.LockType.PASSWORD }
         if (passwordLocks.isEmpty()) throw ObscuraCryptoException.SharedItemsNewerVersion()
-        if (password == null) throw ObscuraCryptoException.WrongPassword()
+        if (passwordBytes == null) throw ObscuraCryptoException.WrongPassword()
         var usable = false
         var spent = 0L
         for (lock in passwordLocks.take(SharedItemsFile.MAXIMUM_PASSWORD_LOCKS_TRIED)) {
@@ -536,7 +556,7 @@ class SharedItemsPreamble private constructor(
             spent += rounds
             val salt = lock.body.copyOfRange(4, 4 + KeyDerivation.SALT_LENGTH)
             val sealed = lock.body.copyOfRange(4 + KeyDerivation.SALT_LENGTH, lock.body.size)
-            val passwordKey = KeyDerivation.pbkdf2SHA256(password, salt, rounds.toInt())
+            val passwordKey = KeyDerivation.pbkdf2SHA256(passwordBytes, salt, rounds.toInt())
             val key = try {
                 AesGcm.open(sealed, passwordKey.secretKey(), header)
             } catch (e: ObscuraCryptoException.AuthenticationFailed) {
@@ -750,6 +770,9 @@ class SharedItemsReader private constructor(
         /** Opens [file]. See [open]. */
         fun open(file: File, password: String?): SharedItemsReader = open(file.inputStream(), password)
 
+        /** [open] with a password given as its UTF-8 bytes, which stay the caller's to clear. */
+        fun open(file: File, passwordBytes: ByteArray): SharedItemsReader = open(file.inputStream(), passwordBytes)
+
         /**
          * Opens [stream] with [password], null for a file sent without one (ask [SharedItemsFile.needsPassword] first). Throws
          * [ObscuraCryptoException.WrongPassword] without reading further when it does not open the file,
@@ -759,11 +782,19 @@ class SharedItemsReader private constructor(
          */
         fun open(stream: InputStream, password: String?): SharedItemsReader = open(stream, password, SharedItemsFile.ROUNDS_BUDGET)
 
-        internal fun open(stream: InputStream, password: String?, roundsBudget: Long): SharedItemsReader {
+        /** [open] with a password given as its UTF-8 bytes, which stay the caller's to clear. */
+        fun open(stream: InputStream, passwordBytes: ByteArray): SharedItemsReader =
+            openSealed(stream, passwordBytes, SharedItemsFile.ROUNDS_BUDGET)
+
+        internal fun open(stream: InputStream, password: String?, roundsBudget: Long): SharedItemsReader =
+            if (password == null) openSealed(stream, null, roundsBudget)
+            else KeyDerivation.withPasswordBytes(password) { openSealed(stream, it, roundsBudget) }
+
+        private fun openSealed(stream: InputStream, passwordBytes: ByteArray?, roundsBudget: Long): SharedItemsReader {
             val input = PushbackInputStream(BufferedInputStream(stream, 64 * 1024), 1)
             try {
                 val preamble = SharedItemsPreamble.read(input)
-                val contentKey = preamble.contentKey(password, roundsBudget)
+                val contentKey = preamble.contentKeyFromBytes(passwordBytes, roundsBudget)
                 val key = SharedItemsFile.recordKey(contentKey)
                 contentKey.clear()
                 val records = SharedItemsRecordStream(input, key, preamble)

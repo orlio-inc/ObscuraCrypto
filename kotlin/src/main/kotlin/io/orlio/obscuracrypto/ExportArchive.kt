@@ -258,8 +258,11 @@ class ExportIndex private constructor(
     }
 
     /** Unwraps the exported vault's master key. The app exports with the vault's own password, so this is normally the export password too. */
-    fun unlockMasterKey(password: String): SecureBytes {
-        val passwordKey = KeyDerivation.pbkdf2SHA256(password, vaultSalt, KeyDerivation.VAULT_ITERATIONS)
+    fun unlockMasterKey(password: String): SecureBytes = KeyDerivation.withPasswordBytes(password) { unlockMasterKey(it) }
+
+    /** [unlockMasterKey] from the password's UTF-8 bytes, which stay the caller's to clear. */
+    fun unlockMasterKey(passwordBytes: ByteArray): SecureBytes {
+        val passwordKey = KeyDerivation.pbkdf2SHA256(passwordBytes, vaultSalt, KeyDerivation.VAULT_ITERATIONS)
         try {
             return AesGcm.unwrapKey(wrappedMasterKey, passwordKey)
         } catch (e: ObscuraCryptoException.AuthenticationFailed) {
@@ -439,8 +442,15 @@ class ExportArchive private constructor(
         /** Opens [file]. See [open]. */
         fun open(file: File, password: String): ExportArchive = open(file.inputStream(), password)
 
+        /** [open] from the password's UTF-8 bytes, which stay the caller's to clear. */
+        fun open(file: File, passwordBytes: ByteArray): ExportArchive = open(file.inputStream(), passwordBytes)
+
         /** Opens [stream], checks [password] against the header, and reads the index. The archive owns the stream from here and closes it on failure. */
-        fun open(stream: InputStream, password: String): ExportArchive {
+        fun open(stream: InputStream, password: String): ExportArchive =
+            KeyDerivation.withPasswordBytes(password) { open(stream, it) }
+
+        /** [open] from the password's UTF-8 bytes, which stay the caller's to clear. */
+        fun open(stream: InputStream, passwordBytes: ByteArray): ExportArchive {
             val input = PushbackInputStream(BufferedInputStream(stream, 64 * 1024), 1)
             try {
                 val first = input.readExactly(ExportHeader.SIZE) ?: ByteArray(0)
@@ -460,7 +470,7 @@ class ExportArchive private constructor(
                     throw ObscuraCryptoException.InvalidExport("${header.kdfIterations} key derivation rounds is implausibly many")
                 }
 
-                val exportKey = KeyDerivation.pbkdf2SHA256(password, header.salt, header.kdfIterations.toInt())
+                val exportKey = KeyDerivation.pbkdf2SHA256(passwordBytes, header.salt, header.kdfIterations.toInt())
                 // Version 1 seals under the export key itself; version 2 under a key derived from it.
                 val key = if (header.version == 1) exportKey.secretKey() else ExportHeader.recordKey(exportKey)
                 val manifest: ByteArray
@@ -503,8 +513,15 @@ class ExportArchive private constructor(
         fun verify(file: File, password: String, progress: ((bytesRead: Long, total: Long) -> Unit)? = null) =
             verify(file.inputStream(), password, progress)
 
-        fun verify(stream: InputStream, password: String, progress: ((bytesRead: Long, total: Long) -> Unit)? = null) {
-            open(stream, password).use { archive ->
+        fun verify(stream: InputStream, password: String, progress: ((bytesRead: Long, total: Long) -> Unit)? = null) =
+            KeyDerivation.withPasswordBytes(password) { verify(stream, it, progress) }
+
+        /** [verify] from the password's UTF-8 bytes, which stay the caller's to clear. */
+        fun verify(file: File, passwordBytes: ByteArray, progress: ((bytesRead: Long, total: Long) -> Unit)? = null) =
+            verify(file.inputStream(), passwordBytes, progress)
+
+        fun verify(stream: InputStream, passwordBytes: ByteArray, progress: ((bytesRead: Long, total: Long) -> Unit)? = null) {
+            open(stream, passwordBytes).use { archive ->
                 val total = archive.index.contentSize
                 var done = 0L
                 archive.skipDatabase()
@@ -612,14 +629,22 @@ class ExportWriter private constructor(
         fun begin(output: OutputStream, password: String, iterations: Int = KeyDerivation.VAULT_ITERATIONS): ExportWriter =
             begin(output, password, iterations, RECORD_SIZE)
 
+        /** [begin] from the password's UTF-8 bytes, which stay the caller's to clear. */
+        fun begin(output: OutputStream, passwordBytes: ByteArray, iterations: Int = KeyDerivation.VAULT_ITERATIONS): ExportWriter =
+            begin(output, passwordBytes, iterations, RECORD_SIZE)
+
         /** With a chosen record size and key block: other values only for tests. */
         internal fun begin(
             output: OutputStream, password: String, iterations: Int, recordSize: Int, keyBlock: ByteArray = byteArrayOf(0),
+        ): ExportWriter = KeyDerivation.withPasswordBytes(password) { begin(output, it, iterations, recordSize, keyBlock) }
+
+        internal fun begin(
+            output: OutputStream, passwordBytes: ByteArray, iterations: Int, recordSize: Int, keyBlock: ByteArray = byteArrayOf(0),
         ): ExportWriter {
             require(iterations >= KeyDerivation.VAULT_ITERATIONS) { "an export must use at least 600,000 rounds" }
             val salt = KeyDerivation.makeSalt()
             val noncePrefix = Random.bytes(4)
-            val exportKey = KeyDerivation.pbkdf2SHA256(password, salt, iterations)
+            val exportKey = KeyDerivation.pbkdf2SHA256(passwordBytes, salt, iterations)
             try {
                 val header = ExportHeader.version2(
                     salt, iterations.toLong(), noncePrefix, recordSize, ExportHeader.keyCommitment(exportKey), keyBlock,

@@ -245,11 +245,27 @@ public enum SharedItemsFile {
                   rounds: KeyDerivation.vaultIterations, recordSize: recordSize)
     }
 
+    /// `write` from the password's UTF-8 bytes, which stay the caller's to clear.
+    public static func write(_ sources: [Source], passwordBytes: SecureBytes?, to destination: URL,
+                             attributes: [FileAttributeKey: Any]? = nil) throws {
+        try write(sources, passwordBytes: passwordBytes, to: destination, attributes: attributes,
+                  rounds: KeyDerivation.vaultIterations, recordSize: recordSize)
+    }
+
     /// `write` with chosen rounds, record size, manifest and padding: other
     /// values only for tests and fixtures (fewer rounds
     /// than a reader accepts, small records that keep fixtures small,
     /// manifests and padding no writer makes).
     static func write(_ sources: [Source], password: String?, to destination: URL,
+                      attributes: [FileAttributeKey: Any]?, rounds: UInt32, recordSize: Int,
+                      manifestOverride: Data? = nil, padding: UInt8 = 0) throws {
+        let passwordBytes = password.map(KeyDerivation.passwordBytes)
+        defer { passwordBytes?.clear() }
+        try write(sources, passwordBytes: passwordBytes, to: destination, attributes: attributes, rounds: rounds,
+                  recordSize: recordSize, manifestOverride: manifestOverride, padding: padding)
+    }
+
+    static func write(_ sources: [Source], passwordBytes: SecureBytes?, to destination: URL,
                       attributes: [FileAttributeKey: Any]?, rounds: UInt32, recordSize: Int,
                       manifestOverride: Data? = nil, padding: UInt8 = 0) throws {
         guard !sources.isEmpty, sources.count <= maximumItems else {
@@ -280,13 +296,13 @@ public enum SharedItemsFile {
         // A password lock is sealed with the header as associated data, and
         // the header gives the key block's length: the lock's size is fixed,
         // so the header is final before the lock is made.
-        let header = makeHeader(keyBlockLength: keyCommitmentSize + 1 + 3 + (password == nil ? contentKeySize : passwordLockSize),
+        let header = makeHeader(keyBlockLength: keyCommitmentSize + 1 + 3 + (passwordBytes == nil ? contentKeySize : passwordLockSize),
                                 recordSize: recordSize, fileId: try SecureRandom.bytes(16), prefix: prefix)
         var keyBlock = try keyCommitment(contentKey)
         keyBlock.append(1)
-        if let password {
+        if let passwordBytes {
             let salt = try KeyDerivation.makeSalt()
-            let passwordKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: salt, iterations: rounds)
+            let passwordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: salt, iterations: rounds)
             let sealed = try contentKey.withKeyBytes {
                 try AESGCM.seal($0, key: try passwordKey.symmetricKey, nonce: AES.GCM.Nonce(), authenticating: header)
             }
@@ -698,11 +714,17 @@ public struct SharedItemsPreamble: Sendable {
     /// (`sharedItemsNotLocked`): anyone who had it could have made it or
     /// changed it, so it must not pass for one sealed with the password.
     func contentKey(password: String?, roundsBudget: UInt32 = SharedItemsFile.roundsBudget) throws -> SecureBytes {
+        let passwordBytes = password.map(KeyDerivation.passwordBytes)
+        defer { passwordBytes?.clear() }
+        return try contentKey(passwordBytes: passwordBytes, roundsBudget: roundsBudget)
+    }
+
+    func contentKey(passwordBytes: SecureBytes?, roundsBudget: UInt32 = SharedItemsFile.roundsBudget) throws -> SecureBytes {
         if let open = locks.first(where: { $0.type == .open }) {
             guard open.body.count == SharedItemsFile.contentKeySize else {
                 throw ObscuraCryptoError.invalidSharedItems("an open lock that holds no key")
             }
-            guard password == nil else { throw ObscuraCryptoError.sharedItemsNotLocked }
+            guard passwordBytes == nil else { throw ObscuraCryptoError.sharedItemsNotLocked }
             let key = SecureBytes(copying: open.body)
             guard try isCommitted(key) else {
                 throw ObscuraCryptoError.sharedItemsDamaged("its key is not the one it commits to")
@@ -711,7 +733,7 @@ public struct SharedItemsPreamble: Sendable {
         }
         let passwordLocks = locks.filter { $0.type == .password }
         guard !passwordLocks.isEmpty else { throw ObscuraCryptoError.sharedItemsNewerVersion }
-        guard let password else { throw ObscuraCryptoError.wrongPassword }
+        guard let passwordBytes else { throw ObscuraCryptoError.wrongPassword }
         var usable = false
         var spent: UInt32 = 0
         for lock in passwordLocks.prefix(SharedItemsFile.maximumPasswordLocksTried) {
@@ -725,7 +747,7 @@ public struct SharedItemsPreamble: Sendable {
             let body = lock.body
             let salt = body.subdata(in: (body.startIndex + 4)..<(body.startIndex + 4 + KeyDerivation.saltLength))
             let sealed = body.subdata(in: (body.startIndex + 4 + KeyDerivation.saltLength)..<body.endIndex)
-            let passwordKey = try KeyDerivation.pbkdf2SHA256(password: password, salt: salt, iterations: rounds)
+            let passwordKey = try KeyDerivation.pbkdf2SHA256(passwordBytes: passwordBytes, salt: salt, iterations: rounds)
             guard var key = try? AESGCM.open(sealed, key: try passwordKey.symmetricKey, authenticating: header) else { continue }
             defer { key.resetBytes(in: 0..<key.count) }
             guard key.count == SharedItemsFile.contentKeySize else { continue }
@@ -885,7 +907,19 @@ public final class SharedItemsReader {
         try self.init(url: url, password: password, roundsBudget: SharedItemsFile.roundsBudget)
     }
 
-    init(url: URL, password: String?, roundsBudget: UInt32) throws {
+    /// `init(url:password:)` from the password's UTF-8 bytes, which stay the
+    /// caller's to clear.
+    public convenience init(url: URL, passwordBytes: SecureBytes?) throws {
+        try self.init(url: url, passwordBytes: passwordBytes, roundsBudget: SharedItemsFile.roundsBudget)
+    }
+
+    convenience init(url: URL, password: String?, roundsBudget: UInt32) throws {
+        let passwordBytes = password.map(KeyDerivation.passwordBytes)
+        defer { passwordBytes?.clear() }
+        try self.init(url: url, passwordBytes: passwordBytes, roundsBudget: roundsBudget)
+    }
+
+    init(url: URL, passwordBytes: SecureBytes?, roundsBudget: UInt32) throws {
         let handle = try FileHandle(forReadingFrom: url)
         _ = fcntl(handle.fileDescriptor, F_NOCACHE, 1)
         self.handle = handle
@@ -894,7 +928,7 @@ public final class SharedItemsReader {
             let fileSize = try handle.seekToEnd()
             let bodyStart = UInt64(preamble.header.count + preamble.keyBlock.count)
             try handle.seek(toOffset: bodyStart)
-            let key = try SharedItemsFile.recordKey(try preamble.contentKey(password: password, roundsBudget: roundsBudget))
+            let key = try SharedItemsFile.recordKey(try preamble.contentKey(passwordBytes: passwordBytes, roundsBudget: roundsBudget))
             let stream = SharedItemsRecordStream(handle: handle, key: key, preamble: preamble, bodySize: fileSize - bodyStart)
             self.preamble = preamble
             self.stream = stream

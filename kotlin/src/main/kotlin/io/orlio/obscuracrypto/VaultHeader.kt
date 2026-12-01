@@ -83,9 +83,12 @@ class VaultHeader(
      * format's floor, so a doctored header cannot make a weak password
      * cheaper to guess.
      */
-    fun unlock(password: String): SecureBytes {
+    fun unlock(password: String): SecureBytes = KeyDerivation.withPasswordBytes(password) { unlock(it) }
+
+    /** [unlock] from the password's UTF-8 bytes, which stay the caller's to clear. */
+    fun unlock(passwordBytes: ByteArray): SecureBytes {
         checkIterations()
-        val passwordKey = KeyDerivation.pbkdf2SHA256(password, salt, kdfIterations.toInt())
+        val passwordKey = KeyDerivation.pbkdf2SHA256(passwordBytes, salt, kdfIterations.toInt())
         try {
             return AesGcm.unwrapKey(wrappedMasterKey, passwordKey)
         } catch (e: ObscuraCryptoException.AuthenticationFailed) {
@@ -101,10 +104,16 @@ class VaultHeader(
      * Nothing else in the vault changes: the database and every media file
      * stay encrypted with the master key they already use.
      */
-    fun changingPassword(oldPassword: String, newPassword: String): VaultHeader {
-        unlock(oldPassword).use { masterKey ->
+    fun changingPassword(oldPassword: String, newPassword: String): VaultHeader =
+        KeyDerivation.withPasswordBytes(oldPassword) { old ->
+            KeyDerivation.withPasswordBytes(newPassword) { new -> changingPassword(old, new) }
+        }
+
+    /** [changingPassword] from the passwords' UTF-8 bytes, which stay the caller's to clear. */
+    fun changingPassword(oldPasswordBytes: ByteArray, newPasswordBytes: ByteArray): VaultHeader {
+        unlock(oldPasswordBytes).use { masterKey ->
             val newSalt = KeyDerivation.makeSalt()
-            val newPasswordKey = KeyDerivation.pbkdf2SHA256(newPassword, newSalt, KeyDerivation.VAULT_ITERATIONS)
+            val newPasswordKey = KeyDerivation.pbkdf2SHA256(newPasswordBytes, newSalt, KeyDerivation.VAULT_ITERATIONS)
             try {
                 return VaultHeader(
                     cipherSuite = cipherSuite,
@@ -145,10 +154,14 @@ class VaultHeader(
      * phrase. Refuses a key that is not this vault's with
      * [ObscuraCryptoException.AuthenticationFailed].
      */
-    fun settingPassword(newPassword: String, masterKey: SecureBytes): VaultHeader {
+    fun settingPassword(newPassword: String, masterKey: SecureBytes): VaultHeader =
+        KeyDerivation.withPasswordBytes(newPassword) { settingPassword(it, masterKey) }
+
+    /** [settingPassword] from the password's UTF-8 bytes, which stay the caller's to clear. */
+    fun settingPassword(passwordBytes: ByteArray, masterKey: SecureBytes): VaultHeader {
         if (!opens(masterKey)) throw ObscuraCryptoException.AuthenticationFailed()
         val newSalt = KeyDerivation.makeSalt()
-        val newPasswordKey = KeyDerivation.pbkdf2SHA256(newPassword, newSalt, KeyDerivation.VAULT_ITERATIONS)
+        val newPasswordKey = KeyDerivation.pbkdf2SHA256(passwordBytes, newSalt, KeyDerivation.VAULT_ITERATIONS)
         try {
             return VaultHeader(
                 cipherSuite = cipherSuite,
@@ -239,10 +252,14 @@ class VaultHeader(
          * [databaseSize] is what the app stores there: the length of the
          * SQLCipher database that follows the header.
          */
-        fun create(password: String, databaseSize: Long = 0): Created {
+        fun create(password: String, databaseSize: Long = 0): Created =
+            KeyDerivation.withPasswordBytes(password) { create(it, databaseSize) }
+
+        /** [create] from the password's UTF-8 bytes, which stay the caller's to clear. */
+        fun create(passwordBytes: ByteArray, databaseSize: Long = 0): Created {
             val masterKey = SecureBytes.random(32)
             val salt = KeyDerivation.makeSalt()
-            val passwordKey = KeyDerivation.pbkdf2SHA256(password, salt, KeyDerivation.VAULT_ITERATIONS)
+            val passwordKey = KeyDerivation.pbkdf2SHA256(passwordBytes, salt, KeyDerivation.VAULT_ITERATIONS)
             try {
                 val header = VaultHeader(
                     salt = salt,
